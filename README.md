@@ -1,7 +1,7 @@
 # Monochrome Toggle
 
 [![Get it on GNOME Extensions](https://img.shields.io/badge/Get%20it%20on-GNOME%20Extensions-4A86CF?logo=gnome&logoColor=white)](https://extensions.gnome.org/extension/9937/monochrome-toggle/)
-[![GNOME Shell 49–50](https://img.shields.io/badge/GNOME%20Shell-49%E2%80%9350-4A86CF?logo=gnome&logoColor=white)](https://www.gnome.org/)
+[![GNOME Shell 49–51](https://img.shields.io/badge/GNOME%20Shell-49%E2%80%9351-4A86CF?logo=gnome&logoColor=white)](https://www.gnome.org/)
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](https://www.gnu.org/licenses/gpl-3.0)
 [![Fork of achroma](https://img.shields.io/badge/fork-achroma-lightgrey)](https://github.com/ktauchathuranga/achroma)
 
@@ -29,7 +29,7 @@ Open Quick Settings (top-right corner), tap the **Tint** pill to toggle the effe
 
 ## Requirements
 
-GNOME Shell 49 or 50.
+GNOME Shell 49, 50 or 51.
 
 ## Credit
 

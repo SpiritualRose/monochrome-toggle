@@ -5,7 +5,8 @@
   "settings-schema": "org.gnome.shell.extensions.monochrome-toggle",
   "shell-version": [
     "49",
-    "50"
+    "50",
+    "51"
   ],
   "url": "https://github.com/SpiritualRose/monochrome-toggle",
   "uuid": "monochrome-toggle@rangol.se",

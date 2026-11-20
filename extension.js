@@ -19,10 +19,25 @@ const SETTINGS_KEY_PROFILE = 'current-profile';
 const DEFAULT_PROFILE_KEY = 'grayscale';
 const TRANSITION_MS = 300;
 const FRAME_MS = 16;
+const EFFECT_PREWARM_DELAY_MS = 500;
+const EFFECT_WARMUP_FRAMES = 2;
+const PREWARM_DELTA = 0.001;
 
 const BC_STATE_KEYS = ['br', 'bg', 'bb', 'cr', 'cg', 'cb'];
 const STATE_KEYS = ['factor', ...BC_STATE_KEYS];
 const NEUTRAL = Object.freeze({ factor: 0, br: 0, bg: 0, bb: 0, cr: 0, cg: 0, cb: 0 });
+const PREWARM = Object.freeze({
+    factor: PREWARM_DELTA,
+    br: PREWARM_DELTA,
+    bg: 0,
+    bb: 0,
+    cr: PREWARM_DELTA,
+    cg: 0,
+    cb: 0,
+});
+
+// Track first-use effect setup per Shell process so the warm-up runs only once.
+let effectsWarmed = false;
 
 function lerp(a, b, t) { return a + (b - a) * t; }
 function easeOutCubic(t) { return 1 - Math.pow(1 - t, 3); }
@@ -38,6 +53,7 @@ function profileToState(profile) {
 }
 
 function profileName(profile) {
+    // Keep profile names as static gettext calls so xgettext can extract them.
     switch (profile.name) {
     case 'Grayscale':
         return _('Grayscale');
@@ -56,6 +72,10 @@ function stateUsesDesat(s) {
 
 function stateUsesBC(s) {
     return BC_STATE_KEYS.some(k => s[k] !== 0);
+}
+
+function stateUsesEffects(s) {
+    return stateUsesDesat(s) || stateUsesBC(s);
 }
 
 function createDesatEffect() {
@@ -92,6 +112,8 @@ const MonochromeToggle = GObject.registerClass(
 
             this.checked = this._settings.get_boolean(SETTINGS_KEY_ACTIVE);
             this._rebuildEffects(this._targetState());
+            if (this.checked)
+                effectsWarmed = true;
             this._updateSubtitle();
 
             this._activeChangedId = this._settings.connect(
@@ -109,12 +131,15 @@ const MonochromeToggle = GObject.registerClass(
                     this._animateToTarget();
                 });
 
-            this.connect('notify::checked', () => {
+            this._checkedChangedId = this.connect('notify::checked', () => {
                 if (this._settings.get_boolean(SETTINGS_KEY_ACTIVE) !== this.checked)
                     this._settings.set_boolean(SETTINGS_KEY_ACTIVE, this.checked);
                 this._animateToTarget();
                 this._updateSubtitle();
             });
+
+            if (!this.checked)
+                this._scheduleEffectWarmup();
         }
 
         _buildProfileItems() {
@@ -170,16 +195,13 @@ const MonochromeToggle = GObject.registerClass(
         }
 
         _attachEffects({ bc, desat }) {
-            // Effects are attached on demand and removed once we land back at neutral.
-            // A permanently attached OffscreenEffect on Main.uiGroup routes every shell
-            // paint through an FBO chain, which interacts badly with mutter's damage
-            // tracking when other parts of the scene graph animate (e.g. wallpaper
-            // crossfades) — the FBO can hold stale content until a full repaint forces
-            // it to refresh, producing a "phantom desktop" that only updates under the
-            // moving cursor and dragged windows.
+            // Attach effects only while they change the rendered output. A neutral
+            // OffscreenEffect still routes shell paints through an FBO chain, which can
+            // confuse Mutter's damage tracking during scene animations such as wallpaper
+            // crossfades. The FBO may then keep stale desktop pixels until a full repaint.
             //
-            // BC first, DESAT second: DESAT (added last) ends up innermost, so BC tints
-            // the desaturated output rather than the other way around.
+            // Add brightness/contrast before desaturation. Clutter applies the later
+            // effect innermost, so this order tints the desaturated output.
             let changed = false;
             if (bc && !this._bcAttached) {
                 Main.uiGroup.add_effect_with_name(BC_NAME, this._bcEffect);
@@ -226,27 +248,71 @@ const MonochromeToggle = GObject.registerClass(
             if (this._animationId) {
                 GLib.source_remove(this._animationId);
                 this._animationId = 0;
+                return true;
             }
+            return false;
         }
 
-        // Animation runs off the GLib main loop. On an idle Wayland desktop mutter's frame clock
-        // pauses when nothing is drawing, which would stall a frame-clock-tied animation. Each
-        // tick sets the effect properties and queues a redraw to schedule the next frame.
-        _animateToTarget() {
-            const start = { ...this._state };
-            const end = this._targetState();
+        _warmState({ forceBC, forceDesat }) {
+            return {
+                ...NEUTRAL,
+                factor: forceDesat ? PREWARM.factor : 0,
+                br: forceBC ? PREWARM.br : 0,
+                cr: forceBC ? PREWARM.cr : 0,
+            };
+        }
 
-            if (STATE_KEYS.every(k => start[k] === end[k])) return;
+        _scheduleEffectWarmup() {
+            if (effectsWarmed || this._animationId)
+                return;
 
-            this._stopAnimation();
-            this._rebuildEffects(start, {
-                forceBC: stateUsesBC(start) || stateUsesBC(end),
-                forceDesat: stateUsesDesat(start) || stateUsesDesat(end),
+            this._animationId = GLib.timeout_add(GLib.PRIORITY_LOW, EFFECT_PREWARM_DELAY_MS, () => {
+                this._animationId = 0;
+
+                if (effectsWarmed || this.checked)
+                    return GLib.SOURCE_REMOVE;
+
+                this._warmUpEffects({
+                    forceBC: true,
+                    forceDesat: true,
+                    onComplete: () => this._rebuildEffects(NEUTRAL),
+                });
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+
+        _warmUpEffects({ forceBC, forceDesat, onComplete }) {
+            let framesLeft = EFFECT_WARMUP_FRAMES;
+
+            // Render a nearly neutral effect chain before the first visible transition.
+            // A tiny non-zero value exercises shader setup without producing a visible
+            // tint, so one-time setup is not counted as elapsed animation time.
+            this._rebuildEffects(this._warmState({ forceBC, forceDesat }), {
+                forceBC,
+                forceDesat,
             });
 
+            this._animationId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FRAME_MS, () => {
+                Main.uiGroup.queue_redraw();
+                framesLeft -= 1;
+
+                if (framesLeft > 0)
+                    return GLib.SOURCE_CONTINUE;
+
+                this._animationId = 0;
+                effectsWarmed = true;
+                onComplete();
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+
+        _startAnimation(start, end) {
             const startTime = GLib.get_monotonic_time();
             const durationUs = TRANSITION_MS * 1000;
 
+            // Drive the animation from the GLib main loop because Mutter may pause the
+            // frame clock on an idle Wayland desktop. Each tick updates the effect
+            // properties and queues a redraw so the next frame is scheduled.
             this._animationId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FRAME_MS, () => {
                 const elapsed = GLib.get_monotonic_time() - startTime;
                 const t = Math.min(elapsed / durationUs, 1);
@@ -266,6 +332,40 @@ const MonochromeToggle = GObject.registerClass(
             });
         }
 
+        _animateToTarget() {
+            const start = { ...this._state };
+            const end = this._targetState();
+            const stoppedAnimation = this._stopAnimation();
+
+            if (STATE_KEYS.every(k => start[k] === end[k])) {
+                if (stoppedAnimation)
+                    this._rebuildEffects(end);
+                return;
+            }
+
+            // Attach any effect used by either endpoint before the first animation
+            // tick so fade-ins are visible and fade-outs stay attached until neutral.
+            const forceBC = stateUsesBC(start) || stateUsesBC(end);
+            const forceDesat = stateUsesDesat(start) || stateUsesDesat(end);
+            if (!effectsWarmed && !stateUsesEffects(start) && (forceBC || forceDesat)) {
+                this._warmUpEffects({
+                    forceBC,
+                    forceDesat,
+                    onComplete: () => {
+                        this._rebuildEffects(start, { forceBC, forceDesat });
+                        this._startAnimation(start, end);
+                    },
+                });
+                return;
+            }
+
+            this._rebuildEffects(start, {
+                forceBC,
+                forceDesat,
+            });
+            this._startAnimation(start, end);
+        }
+
         destroy() {
             this._stopAnimation();
             if (this._activeChangedId) {
@@ -275,6 +375,10 @@ const MonochromeToggle = GObject.registerClass(
             if (this._profileChangedId) {
                 this._settings.disconnect(this._profileChangedId);
                 this._profileChangedId = 0;
+            }
+            if (this._checkedChangedId) {
+                this.disconnect(this._checkedChangedId);
+                this._checkedChangedId = 0;
             }
             this._detachEffects();
             this._clearEffects();
